@@ -67,7 +67,6 @@ def reconcile_transactions(
         if match:
             to_keep.append(yt)
         else:
-            print(yt)
             to_delete.append(yt)
 
     print(f"Debug: {len(to_keep)=} | {len(to_delete)=}")
@@ -105,9 +104,6 @@ def reconcile_transactions(
     else:
         delta = adjusted_balance - current_bank_balance
         reconciliation_possible = abs(delta) < 10  # tolerate < 0.01 zł
-        print(
-            f"Debug: {delta=} | {reconciliation_possible=} | {delta=} | {adjusted_balance=} | {current_bank_balance=}"
-        )
 
     return {
         "to_keep": to_keep,
