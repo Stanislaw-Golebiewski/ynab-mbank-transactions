@@ -44,7 +44,9 @@ class Account(BaseModel):
 class BankTransaction(BaseModel):
     date: date
     amount: int
-    description: str
+    payee: str
+    memo: Optional[str] = None
+    operation_type: Optional[str] = None
 
     def __hash__(self):
         return hash((self.date, self.amount))
@@ -88,3 +90,12 @@ class AddTransactionsResult(BaseModel):
     number_of_transactions: int | None = None
     transaction_ids: list[str] | None = None
     error_msg: str | None = None
+
+
+class DeleteTransactionsResult(BaseModel):
+    deleted_ids: list[str] = []
+    failed: dict[str, str] = {}  # transaction_id -> error message
+
+    @property
+    def is_success(self) -> bool:
+        return not self.failed

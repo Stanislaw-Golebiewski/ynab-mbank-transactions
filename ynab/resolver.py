@@ -9,14 +9,20 @@ class ReconcileTransactionResult(TypedDict):
     to_keep: set[YNABTransaction]
     to_delete: set[YNABTransaction]
     to_add: set[YNABTransactionInput]
-    reconciliation_possible: bool
-    balance_delta: int
+    reconciliation_possible: bool | None  # None = no bank balance given, user must confirm
+    balance_delta: int | None
+    expected_bank_balance: int  # what the bank should show if YNAB == bank after sync
+
+
+def to_grosz(amount_milli: int) -> int:
+    """Compare amounts to the grosz: older imports truncated floats, e.g. -32.05 zł -> -32049."""
+    return round(amount_milli / 10)
 
 
 def reconcile_transactions(
     bank_transactions: list[BankTransaction],
     ynab_transactions: list[YNABTransaction],
-    current_bank_balance: int,  # e.g., 1234560 (milliunits)
+    current_bank_balance: int | None,  # e.g., 1234560 (milliunits); None if unknown
     current_ynab_balance: int,  # e.g., 1234560 (milliunits)
     account_id: str,
     cutoff_days: int = 3,
@@ -54,7 +60,8 @@ def reconcile_transactions(
 
     for yt in non_reconciled:
         match = any(
-            bt.date == yt.date and bt.amount == yt.amount for bt in bank_transactions
+            bt.date == yt.date and to_grosz(bt.amount) == to_grosz(yt.amount)
+            for bt in bank_transactions
         )
         # match = yt in set(bank_transactions)
         if match:
@@ -65,18 +72,19 @@ def reconcile_transactions(
     print(f"Debug: {len(to_keep)=} | {len(to_delete)=}")
 
     # 4. Detect new bank transactions not yet in YNAB
-    already_recorded = {(t.date, t.amount) for t in reconciled + to_keep}
+    already_recorded = {(t.date, to_grosz(t.amount)) for t in reconciled + to_keep}
     bank_recent = [bt for bt in bank_transactions if bt.date >= cutoff_date]
 
     to_add = []
     for bt in bank_recent:
-        if (bt.date, bt.amount) not in already_recorded:
+        if (bt.date, to_grosz(bt.amount)) not in already_recorded:
             to_add.append(
                 YNABTransactionInput(
                     account_id=account_id,
                     date=bt.date,
                     amount=bt.amount,
-                    payee_name=bt.description,
+                    payee_name=bt.payee[:200],
+                    memo=bt.memo[:200] if bt.memo else None,
                     cleared="uncleared",
                     approved=False,
                 )
@@ -89,9 +97,13 @@ def reconcile_transactions(
 
     sum_to_delete = sum(t.amount for t in to_delete)
     sum_to_add = sum(t.amount for t in to_add)
-    print(f"Debug: {adjusted_balance=} | {sum_to_delete=} | {sum_to_add}")
-    delta = adjusted_balance - current_bank_balance
-    reconciliation_possible = floor(adjusted_balance / 10) * 10 == current_bank_balance
+    print(f"Debug: {adjusted_balance=} | {sum_to_delete=} | {sum_to_add=}")
+    if current_bank_balance is None:
+        delta = None
+        reconciliation_possible = None
+    else:
+        delta = adjusted_balance - current_bank_balance
+        reconciliation_possible = abs(delta) < 10  # tolerate < 0.01 zł
 
     return {
         "to_keep": to_keep,
@@ -99,4 +111,5 @@ def reconcile_transactions(
         "to_add": to_add,
         "reconciliation_possible": reconciliation_possible,
         "balance_delta": delta,
+        "expected_bank_balance": adjusted_balance,
     }

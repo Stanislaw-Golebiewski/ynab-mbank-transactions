@@ -2,6 +2,7 @@ import csv
 import re
 from datetime import datetime
 from enum import StrEnum, auto
+from collections.abc import Iterator
 from io import BytesIO
 
 from loguru import logger
@@ -74,35 +75,83 @@ def _parse_money_value_cell(cell: str) -> int:
     return float(cell.removesuffix(" PLN").replace(",", ".").replace(" ", ""))
 
 
-def _get_description_for_mobile_case(parsed_record: dict) -> str:
-    if parsed_record["#Nadawca/Odbiorca"].strip():
-        out = parsed_record["#Nadawca/Odbiorca"].strip()
-    else:
-        out = parsed_record["#Tytuł"].split("/")[0].strip()
-    return out
+_FIELD_SEP = re.compile(r"\s{2,}")
+_ACCOUNT_NUMBER = re.compile(r"^\d{26}$")
 
 
-def _get_description_for_webapp_case(parsed_record: dict) -> str:
-    return parsed_record["#Opis operacji"].split("  ")[0]
+def _is_transfer(operation_type: str) -> bool:
+    """Transfers (incl. BLIK P2P) carry a counterparty + title; purchases carry only a merchant."""
+    return operation_type.startswith(("PRZELEW", "BLIK P2P"))
 
 
-def load_bank_transactions_from_file(
-    file: BytesIO,
-) -> tuple[list[BankTransaction], int | None]:
-    """Load transactions from MBank csv format."""
+def _first_field(value: str) -> str:
+    """Counterparty cells are padded with spaces and followed by an address - keep the name only."""
+    return _FIELD_SEP.split(value.strip())[0].strip() if value.strip() else ""
 
-    out: list[BankTransaction] = []
-    csv_lines, saldo_line, file_type = get_transaction_lines_from_csv(file)
+
+def _parse_mobile_record(record: dict) -> tuple[str, str | None, str]:
+    """Return (payee, memo, operation_type) for a mobile app export row.
+
+    Mobile export has separate columns: operation type, title, counterparty (+ address).
+    """
+    operation_type = record["#Opis operacji"].strip()
+    title = record["#Tytuł"].strip()
+    counterparty = _first_field(record["#Nadawca/Odbiorca"])
+
+    if counterparty:
+        return counterparty, title or None, operation_type
+    # No counterparty (BLIK purchases, card payments, BLIK P2P): the title is the best name we have.
+    # Card payments look like "MERCHANT /City   DATA TRANSAKCJI: ..." - keep the merchant only.
+    payee = _first_field(title.split("/")[0]) or operation_type
+    return payee, None, operation_type
+
+
+def _parse_webapp_record(record: dict) -> tuple[str, str | None, str]:
+    """Return (payee, memo, operation_type) for a web app export row.
+
+    "#Opis operacji" is a space-padded, fixed-width-ish string. Observed layouts:
+      "<CP>, <TITLE>  [address  ][postcode city  ]<TYPE>  <ACCOUNT>"   transfers
+      "<CP> ., <TITLE>  .  BLIK P2P-...  <ACCOUNT>"                     BLIK P2P with title
+      "BLIK P2P-...  <CP>  BLIK P2P-...  <ACCOUNT>"                      BLIK P2P without title
+      "mTransfer  <CP>  [address  ]<TYPE>  <ACCOUNT>"                    mTransfer
+      "<MERCHANT>  [<SHOP>  ]<TYPE>"                                     card / BLIK purchase
+    """
+    parts = [p for p in _FIELD_SEP.split(record["#Opis operacji"].strip()) if p]
+    if parts and _ACCOUNT_NUMBER.match(parts[-1]):
+        parts = parts[:-1]
+    if not parts:
+        return "", None, ""
+    operation_type = parts[-1]
+    head = parts[0]
+
+    if len(parts) > 2 and head in (operation_type, "mTransfer"):
+        return parts[1], None, operation_type
+
+    if _is_transfer(operation_type):
+        for sep in (" ., ", ", "):
+            if sep in head:
+                counterparty, title = head.split(sep, 1)
+                return counterparty.strip(), title.strip() or None, operation_type
+    return head, None, operation_type
+
+
+def iter_bank_records(
+    csv_lines: list[str], file_type: FileSource
+) -> Iterator[tuple[dict, BankTransaction]]:
+    """Yield (raw CSV record, parsed transaction) pairs."""
     for parsed_line in csv.DictReader(csv_lines, delimiter=";"):
         if parsed_line["#Kwota"] == "":
             logger.debug("Skiping empty amount line...")
             continue
 
-        clean_description = (
-            _get_description_for_webapp_case(parsed_line)
+        payee, memo, operation_type = (
+            _parse_webapp_record(parsed_line)
             if file_type == FileSource.WEB_APP
-            else _get_description_for_mobile_case(parsed_line)
+            else _parse_mobile_record(parsed_line)
         )
+        if not memo and operation_type.startswith("BLIK"):
+            # mBank exports often have no title for BLIK operations - at least mark them as BLIK
+            memo = "BLIK"
         clean_amount = _parse_money_value_cell(parsed_line["#Kwota"])
 
         date = None
@@ -114,10 +163,21 @@ def load_bank_transactions_from_file(
 
         transaction = {
             "date": date,
-            "amount": int(clean_amount * 1000),  # Conform to YNAB format
-            "description": clean_description,
+            "amount": round(clean_amount * 1000),  # YNAB milliunits; round() - int() truncates float error
+            "payee": payee,
+            "memo": memo,
+            "operation_type": operation_type,
         }
-        out.append(BankTransaction(**transaction))
+        yield parsed_line, BankTransaction(**transaction)
+
+
+def load_bank_transactions_from_file(
+    file: BytesIO,
+) -> tuple[list[BankTransaction], int | None]:
+    """Load transactions from MBank csv format."""
+
+    csv_lines, saldo_line, file_type = get_transaction_lines_from_csv(file)
+    out = [tx for _, tx in iter_bank_records(csv_lines, file_type)]
     logger.info(f"Loaded {len(out)} lines from file. File type decetcted: {file_type}")
     if saldo_line:
         try:
