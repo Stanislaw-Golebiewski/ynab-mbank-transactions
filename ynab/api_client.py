@@ -1,4 +1,11 @@
-from .models import Budget, Account, YNABTransaction, YNABTransactionInput, AddTransactionsResult
+from .models import (
+    Budget,
+    Account,
+    YNABTransaction,
+    YNABTransactionInput,
+    AddTransactionsResult,
+    DeleteTransactionsResult,
+)
 import requests
 import json
 
@@ -64,3 +71,25 @@ class YNABApiClient:
             is_success=False,
             error_msg=error_msg
         )
+
+    def delete_transaction(self, budget_id: str, transaction_id: str) -> YNABTransaction:
+        """Delete a single transaction. Raises on HTTP / API error."""
+        url = f"{self.BASE_URL}/budgets/{budget_id}/transactions/{transaction_id}"
+        response = requests.delete(url, headers=self.headers)
+        resp_json = response.json()
+        if (data := resp_json.get("data")) is not None:
+            return YNABTransaction(**data["transaction"])
+        error_msg = resp_json.get("error", {}).get("detail") or f"HTTP {response.status_code}"
+        raise RuntimeError(error_msg)
+
+    def delete_transactions(self, budget_id: str, transaction_ids: list[str]) -> DeleteTransactionsResult:
+        """Delete many transactions. YNAB has no bulk delete, so this issues one request per id
+        and keeps going on failure, collecting errors per id."""
+        result = DeleteTransactionsResult()
+        for txn_id in transaction_ids:
+            try:
+                self.delete_transaction(budget_id, txn_id)
+                result.deleted_ids.append(txn_id)
+            except Exception as e:
+                result.failed[txn_id] = str(e)
+        return result

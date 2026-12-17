@@ -130,22 +130,73 @@ def main():
         transactions_to_add = st.session_state.reconcile_result["to_add"]
         transactions_to_delete = st.session_state.reconcile_result["to_delete"]
 
+        delete_enabled = False
         if transactions_to_delete:
-            st.warning(
-                "NOTE: I will not be able to delete transactions, as it is not implemented yet :("
+            with st.expander(
+                f"Show transactions to delete ({len(transactions_to_delete)})"
+            ):
+                st.dataframe(
+                    [
+                        {
+                            "date": t.date,
+                            "amount": t.amount / 1000,
+                            "payee": t.payee_name,
+                            "category": t.category_name,
+                            "memo": t.memo,
+                            "cleared": t.cleared,
+                        }
+                        for t in sorted(transactions_to_delete, key=lambda t: t.date)
+                    ],
+                    hide_index=True,
+                    use_container_width=True,
+                )
+            delete_enabled = st.checkbox(
+                f"Also delete {len(transactions_to_delete)} YNAB transaction(s) "
+                "not found in the bank export",
+                value=False,
             )
+
         if st.button("Run sync"):
-            with st.spinner("Adding new transactions..."):
-                try:
-                    result = st.session_state.client.add_transactions(
-                        BUDGET_ID, ACCOUNT_ID, transactions_to_add
+            client = st.session_state.client
+            ok = True
+
+            if transactions_to_add:
+                with st.spinner("Adding new transactions..."):
+                    try:
+                        add_result = client.add_transactions(
+                            BUDGET_ID, ACCOUNT_ID, transactions_to_add
+                        )
+                        if add_result.is_success:
+                            st.success(
+                                f"Added {add_result.number_of_transactions} transaction(s)."
+                            )
+                        else:
+                            ok = False
+                            st.error(f"Adding failed: {add_result.error_msg}")
+                    except Exception as e:
+                        ok = False
+                        st.error(f"Error while adding: {e}")
+
+            if ok and delete_enabled:
+                with st.spinner("Deleting transactions..."):
+                    del_result = client.delete_transactions(
+                        BUDGET_ID, [t.id for t in transactions_to_delete]
                     )
-                    st.success("✅ Sync completed successfully!")
-                    st.session_state.reconciliation_success = (
-                        False  # Reset after completion
-                    )
-                except Exception as e:
-                    st.error(f"Error during sync: {e}")
+                    if del_result.deleted_ids:
+                        st.success(
+                            f"Deleted {len(del_result.deleted_ids)} transaction(s)."
+                        )
+                    if not del_result.is_success:
+                        ok = False
+                        st.error(
+                            f"Failed to delete {len(del_result.failed)} transaction(s):"
+                        )
+                        for txn_id, err in del_result.failed.items():
+                            st.text(f"{txn_id}: {err}")
+
+            if ok:
+                st.success("✅ Sync completed successfully!")
+                st.session_state.reconciliation_success = False  # Reset after completion
 
 
 if __name__ == "__main__":
