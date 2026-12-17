@@ -3,11 +3,13 @@
 The old importer put e.g. "ZUZA KWIAS ., COFFEEDESK+YOURKAYA" (or just "BLIK P2P-WYCHODZĄCY")
 into the payee and never set a memo. This script re-parses an mBank CSV export, matches each
 non-reconciled YNAB transaction to its bank row (date + amount), and proposes payee/memo fixes.
+It also corrects amounts the old importer truncated by 1 milliunit (e.g. -32.049 -> -32.05).
 
 Safety rules:
   * only non-reconciled, non-deleted transactions of the configured account are touched;
-  * a transaction is changed only if its current payee is still exactly what the OLD parser
+  * payee/memo are changed only if the current payee is still exactly what the OLD parser
     produced for the matching bank row (i.e. you did not rename it by hand);
+  * amounts truncated by 1 milliunit are fixed regardless of payee, if the bank row is unambiguous;
   * an existing memo is never overwritten - memo is only filled in when empty;
   * ambiguous matches (same date + amount, different bank rows) are skipped.
 
@@ -32,6 +34,7 @@ from loguru import logger
 from ynab.api_client import YNABApiClient
 from ynab.importers import FileSource, get_transaction_lines_from_csv, iter_bank_records
 from ynab.models import BankTransaction, YNABTransaction
+from ynab.resolver import to_grosz
 
 BATCH_SIZE = 100
 PAYEE_MAX, MEMO_MAX = 200, 200
@@ -55,6 +58,7 @@ class Fix:
     txn: YNABTransaction
     new_payee: str | None  # None = unchanged
     new_memo: str | None  # None = unchanged
+    new_amount: int | None = None  # None = unchanged
 
     def payload(self) -> dict:
         update: dict = {"id": self.txn.id}
@@ -63,6 +67,8 @@ class Fix:
             update |= {"payee_id": None, "payee_name": self.new_payee}
         if self.new_memo is not None:
             update["memo"] = self.new_memo
+        if self.new_amount is not None:
+            update["amount"] = self.new_amount
         return update
 
     def describe(self) -> str:
@@ -72,6 +78,8 @@ class Fix:
             lines.append(f"    payee: {t.payee_name!r}  →  {self.new_payee!r}")
         if self.new_memo is not None:
             lines.append(f"    memo:  {t.memo!r}  →  {self.new_memo!r}")
+        if self.new_amount is not None:
+            lines.append(f"    amount: {t.amount} → {self.new_amount} (milliunits)")
         return "\n".join(lines)
 
 
@@ -80,29 +88,42 @@ def find_fixes(
 ) -> tuple[list[Fix], dict[str, int]]:
     by_key: dict[tuple, list[tuple[str, BankTransaction]]] = defaultdict(list)
     for legacy, bt in bank_rows:
-        by_key[(bt.date, bt.amount)].append((legacy, bt))
+        by_key[(bt.date, to_grosz(bt.amount))].append((legacy, bt))
 
     fixes: list[Fix] = []
     stats: dict[str, int] = defaultdict(int)
     for t in ynab_txns:
-        candidates = [
-            bt for legacy, bt in by_key.get((t.date, t.amount), [])
-            if _norm(legacy) == _norm(t.payee_name)
-        ]
-        if not candidates:
-            stats["no matching bank row / payee edited manually"] += 1
-            continue
-        if len({(bt.payee, bt.memo) for bt in candidates}) > 1:
-            stats["ambiguous (same date + amount)"] += 1
+        same_key = by_key.get((t.date, to_grosz(t.amount)), [])
+        if not same_key:
+            stats["no matching bank row"] += 1
             continue
 
-        bt = candidates[0]
-        new_payee = bt.payee[:PAYEE_MAX] if _norm(bt.payee) != _norm(t.payee_name) else None
-        new_memo = bt.memo[:MEMO_MAX] if bt.memo and not (t.memo or "").strip() else None
-        if new_payee is None and new_memo is None:
-            stats["already correct"] += 1
+        # Amount: fix truncated milliunits whenever the bank amount is unambiguous,
+        # independent of whether the payee was renamed by hand.
+        bank_amounts = {bt.amount for _, bt in same_key}
+        new_amount = None
+        if len(bank_amounts) == 1 and (amount := bank_amounts.pop()) != t.amount:
+            new_amount = amount
+
+        # Payee / memo: only while the payee is still what the old importer produced.
+        new_payee = new_memo = None
+        skip_reason = "nothing to change"
+        candidates = [bt for legacy, bt in same_key if _norm(legacy) == _norm(t.payee_name)]
+        if not candidates:
+            skip_reason = "payee edited manually"
+        elif len({(bt.payee, bt.memo) for bt in candidates}) > 1:
+            skip_reason = "ambiguous (same date + amount)"
+        else:
+            bt = candidates[0]
+            if _norm(bt.payee) != _norm(t.payee_name):
+                new_payee = bt.payee[:PAYEE_MAX]
+            if bt.memo and not (t.memo or "").strip():
+                new_memo = bt.memo[:MEMO_MAX]
+
+        if new_payee is None and new_memo is None and new_amount is None:
+            stats[skip_reason] += 1
             continue
-        fixes.append(Fix(t, new_payee, new_memo))
+        fixes.append(Fix(t, new_payee, new_memo, new_amount))
     return fixes, stats
 
 
