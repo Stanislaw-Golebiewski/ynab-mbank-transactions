@@ -1,5 +1,5 @@
+from collections import Counter
 from datetime import date, timedelta
-from math import floor
 from typing import TypedDict
 
 from .models import BankTransaction, YNABTransaction, YNABTransactionInput
@@ -54,17 +54,29 @@ def reconcile_transactions(
 
     print(f"Debug: cutoff date {min_ynab_date}")
 
-    # 3. Classify non-reconciled YNAB transactions
+    # 3. Classify non-reconciled YNAB transactions.
+    # Matching is one-to-one: each bank row accounts for a single YNAB transaction,
+    # so a duplicate in YNAB ends up in to_delete. Reconciled ones claim bank rows first.
+    unclaimed = Counter((bt.date, to_grosz(bt.amount)) for bt in bank_transactions)
+    for t in reconciled:
+        unclaimed[(t.date, to_grosz(t.amount))] -= 1
+
     to_keep = []
     to_delete = []
 
-    for yt in non_reconciled:
-        match = any(
-            bt.date == yt.date and to_grosz(bt.amount) == to_grosz(yt.amount)
-            for bt in bank_transactions
-        )
-        # match = yt in set(bank_transactions)
-        if match:
+    # Among duplicates prefer the one with the exact amount, then approved, then categorized
+    exact_bank = {(bt.date, bt.amount) for bt in bank_transactions}
+    for yt in sorted(
+        non_reconciled,
+        key=lambda t: (
+            (t.date, t.amount) not in exact_bank,
+            not t.approved,
+            t.category_name in (None, "Uncategorized"),
+        ),
+    ):
+        key = (yt.date, to_grosz(yt.amount))
+        if unclaimed[key] > 0:
+            unclaimed[key] -= 1
             to_keep.append(yt)
         else:
             to_delete.append(yt)
@@ -72,12 +84,13 @@ def reconcile_transactions(
     print(f"Debug: {len(to_keep)=} | {len(to_delete)=}")
 
     # 4. Detect new bank transactions not yet in YNAB
-    already_recorded = {(t.date, to_grosz(t.amount)) for t in reconciled + to_keep}
     bank_recent = [bt for bt in bank_transactions if bt.date >= cutoff_date]
 
     to_add = []
     for bt in bank_recent:
-        if (bt.date, to_grosz(bt.amount)) not in already_recorded:
+        key = (bt.date, to_grosz(bt.amount))
+        if unclaimed[key] > 0:
+            unclaimed[key] -= 1
             to_add.append(
                 YNABTransactionInput(
                     account_id=account_id,
