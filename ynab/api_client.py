@@ -93,3 +93,17 @@ class YNABApiClient:
             except Exception as e:
                 result.failed[txn_id] = str(e)
         return result
+
+    def update_transactions(self, budget_id: str, updates: list[dict]) -> list[YNABTransaction]:
+        """Bulk-update transactions in a single request (PATCH /transactions).
+
+        Each update dict must contain "id" plus only the fields to change.
+        Raises on API error.
+        """
+        url = f"{self.BASE_URL}/budgets/{budget_id}/transactions"
+        response = requests.patch(url, json={"transactions": updates}, headers=self.headers)
+        resp_json = response.json()
+        if (data := resp_json.get("data")) is not None:
+            return [YNABTransaction(**txn) for txn in data.get("transactions", [])]
+        error_msg = resp_json.get("error", {}).get("detail") or f"HTTP {response.status_code}"
+        raise RuntimeError(error_msg)

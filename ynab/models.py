@@ -44,7 +44,9 @@ class Account(BaseModel):
 class BankTransaction(BaseModel):
     date: date
     amount: int
-    description: str
+    payee: str
+    memo: Optional[str] = None
+    operation_type: Optional[str] = None
 
     def __hash__(self):
         return hash((self.date, self.amount))

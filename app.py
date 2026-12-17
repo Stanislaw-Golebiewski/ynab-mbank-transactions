@@ -93,7 +93,7 @@ def main():
                             if bank_balace_from_file is not None
                             else bank_balance_float
                         )
-                        bank_balance_milli = int(current_balance * 1000)
+                        bank_balance_milli = round(current_balance * 1000)
 
                         result = reconcile_transactions(
                             bank_transactions=bank_transactions,

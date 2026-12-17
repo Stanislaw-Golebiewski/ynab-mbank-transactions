@@ -76,7 +76,8 @@ def reconcile_transactions(
                     account_id=account_id,
                     date=bt.date,
                     amount=bt.amount,
-                    payee_name=bt.description,
+                    payee_name=bt.payee[:200],
+                    memo=bt.memo[:200] if bt.memo else None,
                     cleared="uncleared",
                     approved=False,
                 )
